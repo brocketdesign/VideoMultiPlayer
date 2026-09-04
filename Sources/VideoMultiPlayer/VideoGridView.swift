@@ -26,7 +26,7 @@ struct VideoGridView: View {
                     .foregroundColor(.secondary)
                     .frame(minWidth: 80, alignment: .center)
 
-                Button(action: viewModel.goNext) {
+                Button(action: { viewModel.goNext() }) {
                     Image(systemName: "chevron.forward")
                 }
                 .disabled(!viewModel.canGoNext)
@@ -44,32 +44,18 @@ struct VideoGridView: View {
                 .help(viewModel.isRandomMode ? "Switch to sequential" : "Switch to random")
             }
         }
-        // Keyboard navigation
-        .onKeyPress(.leftArrow)  { viewModel.goPrevious(); return .handled }
-        .onKeyPress(.rightArrow) { viewModel.goNext();     return .handled }
+        // Keyboard navigation (←/→, digits, Space) is handled by the global
+        // key monitor in ContentView so it works regardless of focus.
     }
 
     // MARK: - Grid layout
 
     private var videoGrid: some View {
         GeometryReader { geo in
-            let count   = viewModel.simultaneousCount
-            let videos  = viewModel.currentVideos
-            let cols    = count == 1 ? 1 : 2
-            let rows    = count <= 2 ? 1 : 2
-            let gap: CGFloat = 4
-            let cellW = (geo.size.width  - gap * CGFloat(cols - 1)) / CGFloat(cols)
-            let cellH = (geo.size.height - gap * CGFloat(rows - 1)) / CGFloat(rows)
-
-            VStack(spacing: gap) {
-                ForEach(0..<rows, id: \.self) { row in
-                    HStack(spacing: gap) {
-                        ForEach(0..<cols, id: \.self) { col in
-                            let index = row * cols + col
-                            cellView(index: index, videos: videos)
-                                .frame(width: cellW, height: cellH)
-                        }
-                    }
+            let rects = viewModel.slotRects(containerSize: geo.size)
+            ZStack {
+                ForEach(0..<rects.count, id: \.self) { lane in
+                    slotView(lane: lane, rect: rects[lane], videos: viewModel.currentVideos)
                 }
             }
         }
@@ -77,12 +63,32 @@ struct VideoGridView: View {
     }
 
     @ViewBuilder
-    private func cellView(index: Int, videos: [VideoItem]) -> some View {
-        if index < videos.count {
-            VideoPlayerCell(video: videos[index])
-                .id(videos[index].id)       // Force rebuild when video changes
-        } else {
-            EmptyVideoSlot()
+    private func slotView(lane: Int, rect: CGRect, videos: [VideoItem?]) -> some View {
+        if lane < videos.count {
+            Group {
+                if let video = videos[lane] {
+                    VideoPlayerCell(
+                        video: video,
+                        hotkey: lane + 1,
+                        isFocused: viewModel.focusedLane == lane,
+                        onToggleFocus: {
+                            withAnimation(.easeInOut(duration: 0.25)) { viewModel.toggleFocus(lane: lane) }
+                        },
+                        onSkip: {
+                            withAnimation(.easeInOut(duration: 0.25)) { viewModel.videoDidFinish(lane: lane) }
+                        },
+                        onAdvance: {
+                            withAnimation(.easeInOut(duration: 0.25)) { viewModel.videoDidFinish(lane: lane) }
+                        }
+                    )
+                    .id(video.id)       // Force rebuild when video changes
+                } else {
+                    EmptyVideoSlot()
+                }
+            }
+            // Small gutter between slots
+            .frame(width: max(rect.width - 4, 10), height: max(rect.height - 4, 10))
+            .position(x: rect.midX, y: rect.midY)
         }
     }
 

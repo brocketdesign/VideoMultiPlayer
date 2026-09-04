@@ -120,7 +120,7 @@ struct SidebarView: View {
 
                 Spacer()
 
-                Button(action: viewModel.goNext) {
+                Button(action: { viewModel.goNext() }) {
                     HStack(spacing: 3) {
                         Text("Next")
                         Image(systemName: "chevron.right")
@@ -142,7 +142,7 @@ struct SidebarView: View {
         } else {
             List(Array(viewModel.playbackQueue.enumerated()), id: \.element.id) { index, video in
                 VideoListRow(video: video, queueIndex: index + 1)
-                    .onTapGesture { viewModel.navigateTo(video: video) }
+                    .onTapGesture { viewModel.openPreview(video: video) }
                     .listRowBackground(
                         viewModel.isCurrentlyPlaying(video)
                             ? Color.accentColor.opacity(0.14)

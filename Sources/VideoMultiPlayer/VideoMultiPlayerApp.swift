@@ -14,5 +14,9 @@ struct VideoMultiPlayerApp: App {
             // Remove File > New Window
             CommandGroup(replacing: .newItem) {}
         }
+
+        Settings {
+            PlaybackSettingsView()
+        }
     }
 }
