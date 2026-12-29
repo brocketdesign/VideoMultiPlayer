@@ -91,7 +91,7 @@ struct PreviewOverlay: View {
         let aspect = min(max(viewModel.aspect(for: video), 0.4), 3.0)
         ZStack(alignment: .bottom) {
             AVPlayerViewRepresentation(player: holder.player, showControls: showControls)
-            ProgressBar(progress: holder.progress)
+            ProgressBar(progress: holder.progress) { holder.seek(toFraction: $0) }
         }
         .aspectRatio(aspect, contentMode: .fit)
         .frame(maxWidth: 960, maxHeight: 560)

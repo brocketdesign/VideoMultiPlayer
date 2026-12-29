@@ -4,8 +4,8 @@ struct VideoItem: Identifiable, Hashable {
     let id: UUID
     let url: URL
 
-    init(url: URL) {
-        self.id = UUID()
+    init(url: URL, id: UUID = UUID()) {
+        self.id = id
         self.url = url
     }
 

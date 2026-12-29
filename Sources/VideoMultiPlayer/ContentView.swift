@@ -165,7 +165,27 @@ struct ContentView: View {
             return nil
         }
 
-        guard flags.isEmpty else { return event }  // no Shift+Space, etc.
+        if event.keyCode == 49 && flags == .shift {  // Shift+Space: pause / play
+            viewModel.togglePause()
+            return nil
+        }
+        guard flags.isEmpty else { return event }
+        if event.charactersIgnoringModifiers?.lowercased() == "b" {
+            // Pointer in SwiftUI global coords (top-left origin of the window content)
+            var pointer: CGPoint?
+            if let content = event.window?.contentView {
+                let p = content.convert(event.locationInWindow, from: nil)
+                pointer = CGPoint(x: p.x, y: content.isFlipped ? p.y : content.bounds.height - p.y)
+            }
+            viewModel.toggleBookmarkHighlighted(pointer: pointer)
+            return nil
+        }
+        if event.keyCode == 45 {  // N: new videos in every cell except the highlighted one
+            withAnimation(.easeInOut(duration: 0.25)) {
+                viewModel.refreshUnfocused()
+            }
+            return nil
+        }
         if event.charactersIgnoringModifiers == " " {
             withAnimation(.easeInOut(duration: 0.25)) {
                 viewModel.cycleSimultaneous()

@@ -2,6 +2,8 @@ import SwiftUI
 
 struct SidebarView: View {
     @EnvironmentObject var viewModel: LibraryViewModel
+    @EnvironmentObject var serverModel: ServerViewModel
+    @State private var showsQR = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -93,6 +95,15 @@ struct SidebarView: View {
                 }
             }
 
+            // Bookmarked-only playback
+            Toggle(isOn: $viewModel.showBookmarkedOnly) {
+                Label("Bookmarked only (\(viewModel.bookmarkedCount))",
+                      systemImage: viewModel.showBookmarkedOnly ? "star.fill" : "star")
+                    .font(.callout)
+            }
+            .toggleStyle(.switch)
+            .help("Press B on a hovered video to bookmark it")
+
             Divider()
 
             // Navigation
@@ -129,8 +140,120 @@ struct SidebarView: View {
                 .buttonStyle(.bordered)
                 .disabled(!viewModel.canGoNext)
             }
+
+            Divider()
+
+            mobileAccessSection
         }
         .padding(14)
+    }
+
+    // MARK: - QR code views
+
+    /// QR on a white card — the extra margin helps phone cameras lock on.
+    private func qrView(_ qr: NSImage) -> some View {
+        Image(nsImage: qr)
+            .interpolation(.medium)
+            .resizable()
+            .scaledToFit()
+            .padding(8)
+            .frame(width: 148, height: 148)
+            .background(Color.white)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.black.opacity(0.1), lineWidth: 1)
+            )
+    }
+
+    // MARK: - Mobile Access (local server)
+
+    private var mobileAccessSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Toggle(isOn: $serverModel.isEnabled) {
+                    Label("Mobile Access", systemImage: "antenna.radiowaves.left.and.right")
+                        .font(.callout)
+                }
+                .toggleStyle(.switch)
+
+                Spacer(minLength: 0)
+
+                if serverModel.isRunning {
+                    Button {
+                        showsQR = true
+                    } label: {
+                        Image(systemName: "qrcode.viewfinder")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Show QR code")
+                }
+            }
+
+            if let error = serverModel.errorMessage {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+            } else if let urlText = serverModel.urlText {
+                HStack(spacing: 6) {
+                    Text(urlText)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .textSelection(.enabled)
+                    Button(action: serverModel.copyURLToPasteboard) {
+                        Image(systemName: "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Copy link")
+                }
+
+                // Always-visible QR while the server runs: scan and connect.
+                if let qr = serverModel.qrImage {
+                    VStack(spacing: 6) {
+                        qrView(qr)
+                        Text("Scan to connect")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 2)
+                }
+
+                if serverModel.activeConnections > 0 {
+                    Label(serverModel.activeConnections == 1
+                          ? "1 device connected"
+                          : "\(serverModel.activeConnections) devices connected",
+                          systemImage: "dot.radiowaves.left.and.right")
+                        .font(.caption2)
+                        .foregroundColor(.green)
+                }
+
+                if viewModel.playbackQueue.isEmpty {
+                    Label("Open a folder to share its videos", systemImage: "info.circle")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .popover(isPresented: $showsQR) {
+            VStack(spacing: 12) {
+                Text("Scan to watch on your phone")
+                    .font(.headline)
+                if let qr = serverModel.qrImage {
+                    qrView(qr)
+                        .frame(width: 200, height: 200)
+                }
+                Text(serverModel.urlText ?? "")
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                Text("Your phone must be on the same Wi-Fi network as this Mac.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(24)
+        }
     }
 
     // MARK: - Video List

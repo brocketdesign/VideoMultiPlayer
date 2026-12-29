@@ -13,6 +13,19 @@ struct VideoGridView: View {
                 videoGrid
             }
         }
+        .overlay(alignment: .bottom) {
+            if let message = viewModel.toastMessage {
+                Text(message)
+                    .font(.callout.weight(.medium))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.bottom, 20)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: viewModel.toastMessage)
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
                 Button(action: viewModel.goPrevious) {
@@ -35,6 +48,18 @@ struct VideoGridView: View {
 
             ToolbarItemGroup(placement: .automatic) {
                 Divider()
+                Button(action: viewModel.togglePause) {
+                    Label(viewModel.isPaused ? "Play" : "Pause",
+                          systemImage: viewModel.isPaused ? "play.fill" : "pause.fill")
+                }
+                .help(viewModel.isPaused ? "Resume all videos (⇧Space)" : "Pause all videos (⇧Space)")
+
+                Button(action: { viewModel.showBookmarkedOnly.toggle() }) {
+                    Label("Bookmarked only",
+                          systemImage: viewModel.showBookmarkedOnly ? "star.fill" : "star")
+                }
+                .help(viewModel.showBookmarkedOnly ? "Show all videos" : "Play only bookmarked videos")
+
                 Button(action: viewModel.toggleRandomMode) {
                     Label(
                         viewModel.isRandomMode ? "Random: On" : "Random: Off",
@@ -53,11 +78,18 @@ struct VideoGridView: View {
     private var videoGrid: some View {
         GeometryReader { geo in
             let rects = viewModel.slotRects(containerSize: geo.size)
+            let _ = {
+                viewModel.gridFrameInWindow = geo.frame(in: .global)
+                viewModel.laneRectsInGrid = rects
+            }()
             ZStack {
                 ForEach(0..<rects.count, id: \.self) { lane in
                     slotView(lane: lane, rect: rects[lane], videos: viewModel.currentVideos)
                 }
             }
+            // Smooth the one layout shift that happens when a new video's
+            // real aspect ratio finishes loading.
+            .animation(.easeInOut(duration: 0.3), value: rects)
         }
         .padding(4)
     }
@@ -77,11 +109,16 @@ struct VideoGridView: View {
                         onSkip: {
                             withAnimation(.easeInOut(duration: 0.25)) { viewModel.videoDidFinish(lane: lane) }
                         },
+                        isBookmarked: viewModel.isBookmarked(video),
+                        onBookmark: { viewModel.toggleBookmark(video) },
+                        isPaused: viewModel.isPaused,
                         onAdvance: {
                             withAnimation(.easeInOut(duration: 0.25)) { viewModel.videoDidFinish(lane: lane) }
                         }
                     )
                     .id(video.id)       // Force rebuild when video changes
+                    // Crossfade on skip/advance: old cell fades out, new one fades in
+                    .transition(.opacity)
                 } else {
                     EmptyVideoSlot()
                 }
@@ -100,7 +137,8 @@ struct VideoGridView: View {
                 .font(.system(size: 64))
                 .foregroundColor(.secondary.opacity(0.35))
             VStack(spacing: 6) {
-                Text("No Videos Loaded")
+                Text(viewModel.showBookmarkedOnly && !viewModel.allVideos.isEmpty
+                     ? "No Bookmarked Videos" : "No Videos Loaded")
                     .font(.title2)
                     .foregroundColor(.secondary.opacity(0.8))
                 Text("Open a folder in the sidebar to get started")

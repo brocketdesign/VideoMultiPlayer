@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import AVFoundation
+import Combine
 
 @MainActor
 class LibraryViewModel: ObservableObject {
@@ -9,12 +10,20 @@ class LibraryViewModel: ObservableObject {
 
     @Published var allVideos: [VideoItem] = []
     @Published var selectedFolderURL: URL?
-    @Published var isRandomMode: Bool = false
-    @Published private(set) var currentPage: Int = 0
+    @Published var isRandomMode: Bool = false {
+        didSet {
+            guard oldValue != isRandomMode else { return }
+            UserDefaults.standard.set(isRandomMode, forKey: Self.randomModeKey)
+        }
+    }
     @Published private(set) var playbackQueue: [VideoItem] = []
-    /// Per-cell advancement: how many videos each lane has advanced past its
-    /// page position. Lets one finished video move on without disturbing the others.
-    @Published private(set) var laneOffsets: [Int] = []
+    /// Queue index shown in each grid cell (lane); nil = empty cell.
+    @Published private(set) var laneIndices: [Int?] = [] {
+        didSet { saveSession() }
+    }
+    /// First queue index never shown yet. Every new video comes from here, so
+    /// a pass through the (shuffled) queue never repeats a video.
+    private(set) var nextIndex: Int = 0
     /// Lane currently expanded via its focus button; nil = no focus.
     @Published var focusedLane: Int? = nil
     /// Video shown in the preview overlay (sidebar click); nil = closed.
@@ -22,25 +31,97 @@ class LibraryViewModel: ObservableObject {
     /// True while a floating always-on-top video window is open.
     @Published private(set) var isFloating: Bool = false
     private var floatingController: FloatingVideoController?
+    /// EXPERIMENTAL: mirrors the first visible video as a live desktop
+    /// wallpaper that follows the user across all Spaces. Off by default.
+    @Published var isWallpaperEnabled: Bool =
+        UserDefaults.standard.bool(forKey: PlaybackSettings.videoWallpaperKey) {
+        didSet {
+            guard oldValue != isWallpaperEnabled else { return }
+            UserDefaults.standard.set(isWallpaperEnabled, forKey: PlaybackSettings.videoWallpaperKey)
+            syncWallpaper()
+        }
+    }
+    private var wallpaperController: VideoWallpaperController?
+    private var wallpaperCancellables: Set<AnyCancellable> = []
     /// Cached width/height ratio per video URL, loaded asynchronously.
     @Published private(set) var aspectCache: [URL: CGFloat] = [:]
     private var aspectLoadsInFlight: Set<URL> = []
+    /// Last known aspect per lane. While a newly swapped-in video's real ratio
+    /// is still loading, its lane keeps the previous aspect so the grid doesn't
+    /// transiently rearrange (and then rearrange again once the ratio loads).
+    private var stableLaneAspects: [CGFloat] = []
+    /// Shift+Space: pauses/resumes every visible video.
+    @Published var isPaused: Bool = false
+    /// Last laid-out grid, in window (SwiftUI global, top-left origin) coords.
+    /// Used to find the video under the pointer at the moment a key is pressed,
+    /// since hover events go stale when the layout changes under a still mouse.
+    var gridFrameInWindow: CGRect = .zero
+    var laneRectsInGrid: [CGRect] = []
+    /// Show only videos stored in the bookmarks folder.
+    @Published var showBookmarkedOnly: Bool =
+        UserDefaults.standard.bool(forKey: LibraryViewModel.bookmarkedOnlyKey) {
+        didSet {
+            guard oldValue != showBookmarkedOnly else { return }
+            UserDefaults.standard.set(showBookmarkedOnly, forKey: Self.bookmarkedOnlyKey)
+            buildQueue()
+        }
+    }
+    /// Transient message shown after a bookmark action.
+    @Published var toastMessage: String?
+    private var toastTask: Task<Void, Never>?
+    static let bookmarkFolderName = "Bookmarked"
+    private static let bookmarkedOnlyKey = "sessionBookmarkedOnly"
+    /// bookmarked path → original path, so un-bookmarking puts the file back.
+    private static let bookmarkOriginsKey = "bookmarkOriginalPaths"
     private static let lastFolderKey = "lastSelectedFolderPath"
+    private static let simultaneousCountKey = "sessionSimultaneousCount"
+    private static let randomModeKey = "sessionRandomMode"
+    private static let laneIndicesKey = "sessionLaneIndices"
+    private static let nextIndexKey = "sessionNextIndex"
+    private static let queueOrderKey = "sessionQueueOrder"
+    private var isRestoring = false
 
     init() {
+        let defaults = UserDefaults.standard
+        let savedCount = defaults.integer(forKey: Self.simultaneousCountKey)
+        if (1...4).contains(savedCount) {
+            simultaneousCount = savedCount
+        }
+        isRandomMode = defaults.bool(forKey: Self.randomModeKey)
+        isRestoring = true
         restoreLastFolder()
+        isRestoring = false
+        observeWallpaperVideo()
+        syncWallpaper()
     }
 
-    /// Changing simultaneousCount recalculates the page to keep the
-    /// first visible video on screen.
+    /// Changing simultaneousCount keeps every video already on screen (and
+    /// where it was in its playback); added cells take videos never shown yet.
     @Published var simultaneousCount: Int = 2 {
         didSet {
-            guard oldValue != simultaneousCount, !playbackQueue.isEmpty else { return }
-            let firstVisibleIndex = currentPage * oldValue
-            let newPage = firstVisibleIndex / simultaneousCount
-            currentPage = min(newPage, max(0, totalPages - 1))
-            resetLaneOffsets()
+            guard oldValue != simultaneousCount else { return }
+            UserDefaults.standard.set(simultaneousCount, forKey: Self.simultaneousCountKey)
+            guard !playbackQueue.isEmpty else { return }
+            var shown = laneIndices.compactMap { $0 }
+            var focusedIndex: Int? = nil
+            if let lane = focusedLane, lane < laneIndices.count, let idx = laneIndices[lane] {
+                focusedIndex = idx
+                // The focused video survives a shrink: move it to the front.
+                shown.removeAll { $0 == idx }
+                shown.insert(idx, at: 0)
+            }
+            shown = Array(shown.prefix(simultaneousCount))
+            var lanes: [Int?] = shown
+            while lanes.count < simultaneousCount { lanes.append(takeNextIndex(excluding: lanes)) }
+            laneIndices = lanes
+            focusedLane = focusedIndex.flatMap { idx in lanes.firstIndex(of: idx) }
         }
+    }
+
+    /// Page-like position derived from how far through the queue we are.
+    var currentPage: Int {
+        let count = max(1, simultaneousCount)
+        return max(0, nextIndex - 1) / count
     }
 
     // MARK: - Supported Extensions
@@ -56,12 +137,9 @@ class LibraryViewModel: ObservableObject {
     /// past its page position shows the next queue video for that lane;
     /// nil means the lane has run out of videos.
     var currentVideos: [VideoItem?] {
-        let count = max(1, simultaneousCount)
         guard !playbackQueue.isEmpty else { return [] }
-        return (0..<count).map { lane in
-            let offset = lane < laneOffsets.count ? laneOffsets[lane] : 0
-            let index = currentPage * count + lane + offset * count
-            return index < playbackQueue.count ? playbackQueue[index] : nil
+        return laneIndices.map { idx in
+            idx.flatMap { playbackQueue.indices.contains($0) ? playbackQueue[$0] : nil }
         }
     }
 
@@ -70,8 +148,8 @@ class LibraryViewModel: ObservableObject {
         return (playbackQueue.count + simultaneousCount - 1) / simultaneousCount
     }
 
-    var canGoNext: Bool { currentPage < totalPages - 1 }
-    var canGoPrevious: Bool { currentPage > 0 }
+    var canGoNext: Bool { nextIndex < playbackQueue.count }
+    var canGoPrevious: Bool { (laneIndices.compactMap { $0 }.min() ?? 0) > 0 }
 
     var progressText: String {
         guard !playbackQueue.isEmpty else { return "—" }
@@ -80,9 +158,7 @@ class LibraryViewModel: ObservableObject {
 
     var videoRangeText: String {
         guard !playbackQueue.isEmpty else { return "" }
-        let start = currentPage * simultaneousCount + 1
-        let end = min((currentPage + 1) * simultaneousCount, playbackQueue.count)
-        return "Videos \(start)–\(end) of \(playbackQueue.count)"
+        return "\(nextIndex) of \(playbackQueue.count) videos seen"
     }
 
     // MARK: - Actions
@@ -103,45 +179,187 @@ class LibraryViewModel: ObservableObject {
 
     func goNext(wrap: Bool = false) {
         if canGoNext {
-            currentPage += 1
-            resetLaneOffsets()
+            fillLanes(from: nextIndex)
         } else if wrap && UserDefaults.standard.bool(forKey: PlaybackSettings.wrapAroundKey) == true {
-            currentPage = 0
-            resetLaneOffsets()
+            fillLanes(from: 0)
         }
     }
 
-    /// Called when one video reaches its end: only that cell moves on to its
-    /// next video in the queue; the other cells keep playing undisturbed.
+    /// Called when one video reaches its end (or is skipped): only that cell
+    /// moves on, to the next never-shown video; the other cells keep playing.
     func videoDidFinish(lane: Int) {
-        let count = max(1, simultaneousCount)
-        guard lane >= 0, lane < count, !playbackQueue.isEmpty else { return }
-        while laneOffsets.count < count { laneOffsets.append(0) }
-
-        let nextOffset = laneOffsets[lane] + 1
-        let nextIndex = currentPage * count + lane + nextOffset * count
-        if nextIndex < playbackQueue.count {
-            laneOffsets[lane] = nextOffset
-        } else if UserDefaults.standard.bool(forKey: PlaybackSettings.wrapAroundKey) {
-            // Wrap just this lane back to its page position
-            laneOffsets[lane] = 0
+        guard lane >= 0, lane < laneIndices.count, !playbackQueue.isEmpty else { return }
+        let others = laneIndices.enumerated().filter { $0.offset != lane }.map(\.element)
+        if nextIndex >= playbackQueue.count {
+            guard UserDefaults.standard.bool(forKey: PlaybackSettings.wrapAroundKey) else { return }
+            nextIndex = 0  // whole queue seen: start a new pass
+        }
+        if let idx = takeNextIndex(excluding: others) {
+            laneIndices[lane] = idx
         }
         // Otherwise the lane stays on its finished (paused) video.
     }
 
-    func goPrevious() {
-        guard canGoPrevious else { return }
-        currentPage -= 1
-        resetLaneOffsets()
+    /// N key: swaps every cell except the highlighted (focused) one for
+    /// never-shown videos; with nothing highlighted, swaps them all.
+    func refreshUnfocused() {
+        let before = laneIndices
+        for lane in laneIndices.indices where lane != focusedLane {
+            videoDidFinish(lane: lane)
+        }
+        let changed = zip(before, laneIndices).filter { $0 != $1 }.count
+        if changed == 0 {
+            showToast("No unseen videos left")
+        } else if let lane = focusedLane {
+            showToast("New videos — kept video \(lane + 1)")
+        } else {
+            showToast("New videos")
+        }
     }
 
-    private func resetLaneOffsets() {
-        laneOffsets = Array(repeating: 0, count: max(1, simultaneousCount))
+    func goPrevious() {
+        guard canGoPrevious else { return }
+        let first = laneIndices.compactMap { $0 }.min() ?? 0
+        fillLanes(from: max(0, first - max(1, simultaneousCount)))
+    }
+
+    /// Shows `count` consecutive queue videos starting at `start`.
+    private func fillLanes(from start: Int) {
+        let count = max(1, simultaneousCount)
+        let end = min(start + count, playbackQueue.count)
+        laneIndices = (0..<count).map { start + $0 < end ? start + $0 : nil }
+        nextIndex = max(end, 0)
+        saveSession()
         focusedLane = nil
+    }
+
+    /// Hands out the next never-shown queue index, skipping any already on screen.
+    private func takeNextIndex(excluding visible: [Int?]) -> Int? {
+        while nextIndex < playbackQueue.count {
+            let idx = nextIndex
+            nextIndex += 1
+            if !visible.contains(idx) { saveSession(); return idx }
+        }
+        return nil
     }
 
     func toggleFocus(lane: Int) {
         focusedLane = focusedLane == lane ? nil : lane
+    }
+
+    // MARK: - Pause & bookmarks
+
+    func togglePause() { isPaused.toggle() }
+
+    /// Lane the keyboard shortcut targets: the one under the pointer,
+    /// else the expanded one, else the only one.
+    func highlightedLane(pointer: CGPoint?) -> Int? {
+        let videos = currentVideos
+        if let pointer, gridFrameInWindow.contains(pointer) {
+            let local = CGPoint(x: pointer.x - gridFrameInWindow.minX, y: pointer.y - gridFrameInWindow.minY)
+            if let lane = laneRectsInGrid.firstIndex(where: { $0.contains(local) }),
+               lane < videos.count, videos[lane] != nil { return lane }
+        }
+        if let lane = focusedLane, lane < videos.count, videos[lane] != nil { return lane }
+        if videos.count == 1, videos[0] != nil { return 0 }
+        return nil
+    }
+
+    var bookmarksFolderURL: URL? {
+        selectedFolderURL?.appendingPathComponent(Self.bookmarkFolderName, isDirectory: true)
+    }
+
+    var bookmarkedCount: Int { allVideos.filter(isBookmarked).count }
+
+    func isBookmarked(_ video: VideoItem) -> Bool {
+        guard let folder = bookmarksFolderURL?.standardizedFileURL.path else { return false }
+        return video.url.standardizedFileURL.path.hasPrefix(folder + "/")
+    }
+
+    /// B key: bookmark / un-bookmark the highlighted video.
+    func toggleBookmarkHighlighted(pointer: CGPoint?) {
+        guard let lane = highlightedLane(pointer: pointer), let video = currentVideos[lane] else {
+            showToast("Hover a video to bookmark it")
+            return
+        }
+        toggleBookmark(video)
+    }
+
+    /// Moves the file into `<library>/Bookmarked/`, or back to where it came from.
+    func toggleBookmark(_ video: VideoItem) {
+        guard let folder = bookmarksFolderURL else { return }
+        let fm = FileManager.default
+        var origins = UserDefaults.standard.dictionary(forKey: Self.bookmarkOriginsKey) as? [String: String] ?? [:]
+        let wasBookmarked = isBookmarked(video)
+        let destination: URL
+        if wasBookmarked {
+            let original = origins[video.url.path].map { URL(fileURLWithPath: $0) }
+                ?? selectedFolderURL!.appendingPathComponent(video.url.lastPathComponent)
+            destination = uniqueURL(original)
+        } else {
+            destination = uniqueURL(folder.appendingPathComponent(video.url.lastPathComponent))
+        }
+        do {
+            try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.moveItem(at: video.url, to: destination)
+        } catch {
+            showToast("Couldn't move file: \(error.localizedDescription)")
+            return
+        }
+        if wasBookmarked {
+            origins.removeValue(forKey: video.url.path)
+        } else {
+            origins[destination.path] = video.url.path
+        }
+        UserDefaults.standard.set(origins, forKey: Self.bookmarkOriginsKey)
+
+        // Same id keeps the playing cell alive (the open file follows the move).
+        let moved = VideoItem(url: destination, id: video.id)
+        allVideos = allVideos.map { $0.id == video.id ? moved : $0 }
+        if previewVideo?.id == video.id { previewVideo = moved }
+        if showBookmarkedOnly && wasBookmarked {
+            // It no longer belongs in the bookmarked-only queue.
+            if let removed = playbackQueue.firstIndex(where: { $0.id == video.id }) {
+                playbackQueue.remove(at: removed)
+                if removed < nextIndex { nextIndex -= 1 }
+                var lanes = laneIndices.map { idx -> Int? in
+                    guard let idx else { return nil }
+                    if idx == removed { return nil }
+                    return idx > removed ? idx - 1 : idx
+                }
+                for lane in lanes.indices where lanes[lane] == nil && laneIndices[lane] == removed {
+                    lanes[lane] = takeNextIndex(excluding: lanes)
+                }
+                laneIndices = lanes
+            }
+        } else {
+            playbackQueue = playbackQueue.map { $0.id == video.id ? moved : $0 }
+        }
+        showToast(wasBookmarked ? "Removed from bookmarks" : "Bookmarked ★ \(video.name)")
+    }
+
+    private func uniqueURL(_ url: URL) -> URL {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return url }
+        let base = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension
+        let dir = url.deletingLastPathComponent()
+        var n = 2
+        while true {
+            let candidate = dir.appendingPathComponent("\(base) \(n)").appendingPathExtension(ext)
+            if !fm.fileExists(atPath: candidate.path) { return candidate }
+            n += 1
+        }
+    }
+
+    private func showToast(_ message: String) {
+        toastMessage = message
+        toastTask?.cancel()
+        toastTask = Task {
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            toastMessage = nil
+        }
     }
 
     // MARK: - Aspect ratios & dynamic layout
@@ -174,7 +392,19 @@ class LibraryViewModel: ObservableObject {
         guard containerSize.width > 1, containerSize.height > 1, !videos.isEmpty else {
             return Array(repeating: .zero, count: videos.count)
         }
-        let aspects = videos.map { $0.map { aspect(for: $0) } ?? CGFloat(16.0 / 9.0) }
+        let aspects = videos.enumerated().map { lane, video -> CGFloat in
+            guard let video else {
+                return lane < stableLaneAspects.count ? stableLaneAspects[lane] : CGFloat(16.0 / 9.0)
+            }
+            if let cached = aspectCache[video.url] {
+                if lane < stableLaneAspects.count { stableLaneAspects[lane] = cached }
+                return cached
+            }
+            loadAspect(for: video.url)
+            // Real ratio still loading: hold the lane's previous layout stable.
+            return lane < stableLaneAspects.count ? stableLaneAspects[lane] : CGFloat(16.0 / 9.0)
+        }
+        while stableLaneAspects.count < aspects.count { stableLaneAspects.append(16.0 / 9.0) }
         let containerAspect = containerSize.width / containerSize.height
         return DynamicGridArranger.arrange(aspects: aspects, containerAspect: containerAspect, focused: focusedLane)
             .map { CGRect(x: $0.minX * containerSize.width, y: $0.minY * containerSize.height,
@@ -195,8 +425,7 @@ class LibraryViewModel: ObservableObject {
     /// Navigate directly to the page containing the given video.
     func navigateTo(video: VideoItem) {
         guard let index = playbackQueue.firstIndex(where: { $0.id == video.id }) else { return }
-        currentPage = index / simultaneousCount
-        resetLaneOffsets()
+        fillLanes(from: index)
     }
 
     /// Space bar: bump the number of simultaneous videos, wrapping 4 → 1.
@@ -257,6 +486,44 @@ class LibraryViewModel: ObservableObject {
         currentVideos.contains(where: { $0?.id == video.id })
     }
 
+    // MARK: - Experimental desktop wallpaper
+
+    /// Replays the wallpaper whenever the first visible video changes.
+    private func observeWallpaperVideo() {
+        // @Published fires on willSet, so defer to the next main-queue pass
+        // to read `currentVideos` after the state has settled.
+        Publishers.Merge4(
+            $playbackQueue.map { _ in () },
+            $laneIndices.map { _ in () },
+            $focusedLane.map { _ in () },
+            $simultaneousCount.map { _ in () }
+        )
+        .receive(on: DispatchQueue.main)
+        .map { [weak self] _ in self?.currentVideos.first ?? nil }
+        .removeDuplicates()
+        .sink { [weak self] video in
+            guard let self, self.isWallpaperEnabled else { return }
+            self.syncWallpaper(to: video)
+        }
+        .store(in: &wallpaperCancellables)
+    }
+
+    private func syncWallpaper() {
+        syncWallpaper(to: currentVideos.first ?? nil)
+    }
+
+    private func syncWallpaper(to video: VideoItem?) {
+        guard isWallpaperEnabled, let video else {
+            wallpaperController?.hide()
+            wallpaperController = nil
+            return
+        }
+        if wallpaperController == nil {
+            wallpaperController = VideoWallpaperController()
+        }
+        wallpaperController?.show(url: video.url)
+    }
+
     // MARK: - Private
 
     /// On launch, re-opens the last selected folder if it still exists on disk.
@@ -303,8 +570,34 @@ class LibraryViewModel: ObservableObject {
     /// Builds (or rebuilds) the playback queue. In random mode the queue is
     /// shuffled once; navigation never repeats a video within one pass.
     private func buildQueue() {
-        playbackQueue = isRandomMode ? allVideos.shuffled() : allVideos
-        currentPage = 0
-        resetLaneOffsets()
+        let source = showBookmarkedOnly ? allVideos.filter(isBookmarked) : allVideos
+        let defaults = UserDefaults.standard
+        if isRestoring, restoreSession(source: source) { return }
+        playbackQueue = isRandomMode ? source.shuffled() : source
+        defaults.set(playbackQueue.map(\.url.path), forKey: Self.queueOrderKey)
+        fillLanes(from: 0)
+    }
+
+    /// On launch: reuse the saved (shuffled) order and position so a new
+    /// launch continues the same pass instead of reshuffling into repeats.
+    private func restoreSession(source: [VideoItem]) -> Bool {
+        let defaults = UserDefaults.standard
+        guard let order = defaults.stringArray(forKey: Self.queueOrderKey),
+              let saved = defaults.array(forKey: Self.laneIndicesKey) as? [Int] else { return false }
+        let byPath = Dictionary(source.map { ($0.url.path, $0) }, uniquingKeysWith: { a, _ in a })
+        guard order.count == source.count, Set(order) == Set(byPath.keys) else { return false }
+        playbackQueue = order.compactMap { byPath[$0] }
+        let count = max(1, simultaneousCount)
+        var lanes: [Int?] = saved.prefix(count).map { playbackQueue.indices.contains($0) ? $0 : nil }
+        nextIndex = min(max(defaults.integer(forKey: Self.nextIndexKey), 0), playbackQueue.count)
+        while lanes.count < count { lanes.append(takeNextIndex(excluding: lanes)) }
+        laneIndices = lanes
+        return true
+    }
+
+    private func saveSession() {
+        let defaults = UserDefaults.standard
+        defaults.set(laneIndices.map { $0 ?? -1 }, forKey: Self.laneIndicesKey)
+        defaults.set(nextIndex, forKey: Self.nextIndexKey)
     }
 }

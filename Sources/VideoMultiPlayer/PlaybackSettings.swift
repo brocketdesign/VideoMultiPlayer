@@ -8,6 +8,7 @@ enum PlaybackSettings {
     static let advanceOnFinishKey = "advanceOnFinish"
     static let wrapAroundKey = "wrapAroundPages"
     static let showControlsKey = "showVideoControls"
+    static let videoWallpaperKey = "experimentalVideoWallpaper"
 
     /// When true, a finished video advances to the next page instead of looping.
     static let defaultAdvanceOnFinish = true
@@ -20,6 +21,7 @@ enum PlaybackSettings {
 // MARK: - Settings Scene
 
 struct PlaybackSettingsView: View {
+    @EnvironmentObject var viewModel: LibraryViewModel
     @AppStorage(PlaybackSettings.advanceOnFinishKey) private var advanceOnFinish = PlaybackSettings.defaultAdvanceOnFinish
     @AppStorage(PlaybackSettings.wrapAroundKey) private var wrapAround = PlaybackSettings.defaultWrapAround
     @AppStorage(PlaybackSettings.showControlsKey) private var showControls = PlaybackSettings.defaultShowControls
@@ -36,6 +38,13 @@ struct PlaybackSettingsView: View {
                 .disabled(!advanceOnFinish)
 
             Toggle("Show video controls (play/pause, scrubber)", isOn: $showControls)
+
+            Section("Experimental") {
+                Toggle("Video desktop wallpaper", isOn: $viewModel.isWallpaperEnabled)
+                Text("Plays the first visible video behind your desktop icons — muted and looping — and follows you across all desktops and fullscreen apps. Clicks pass through to the desktop.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
         }
         .padding(20)
         .frame(width: 380)
